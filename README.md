@@ -94,8 +94,9 @@ The package enforces these rules, taken from ZATCA's *E-invoicing Detailed Techn
 2. The ICV increases by one for each generated document and is never reused.
 3. The PIH is the hash of the document generated immediately before, **even if that document was rejected**. ZATCA
    stores the hashes of rejected documents too.
-4. A rejected document is never fixed or deleted. The correction is a new document with a new UUID and ICV; its PIH
-   is the rejected document's hash.
+4. A rejected document is never fixed or deleted. The correction is a new document with a new UUID and the next ICV.
+   Like every document, its PIH is the hash of the document generated just before it, which is the rejected one only
+   if nothing else was issued in between (FAQ, pages 77-78).
 5. Documents can be submitted in any order, as long as they were generated in sequence. ZATCA checks the sequence
    later; gaps are investigated and can lead to penalties.
 6. Submitting the same document again is safe: ZATCA identifies a document by its UUID and hash.
@@ -456,7 +457,20 @@ Schedule::call(function () {
 ### After a rejection
 
 A rejected document stays in the chain unchanged. Fix the cause (the data, the seller's address, the totals) and
-issue a **new** document. It gets the next ICV and the rejected document's hash as its PIH.
+issue a **new** document with `issue()`. Like every document, it gets the next ICV and, as its PIH, the hash of the
+document the unit generated just before it. Other orders are usually issued while someone fixes the rejection, so
+that is often not the rejected document:
+
+```
+ICV 2  rejected
+ICV 3  issued for another order
+ICV 4  issued for another order
+ICV 5  correction of ICV 2: PIH = hash of ICV 4
+```
+
+ZATCA states this in the FAQ (pages 77-78): the PIH of a corrected invoice "will be based on immediately preceding
+document (not necessarily linked to the rejected invoice)". Never set the PIH yourself; `issue()` takes it from the
+unit.
 
 - **Standard invoice rejected:** it is not a valid tax invoice and the buyer has not received it. Issue the corrected
   invoice with the current date.
@@ -576,8 +590,38 @@ An application that already issues documents, with 1.x or its own code, keeps it
 
 1. **Install** the package and run the migration.
 2. **Stop issuing** for the unit: pause the queue workers or put the application in maintenance mode.
-3. **Find the last generated document** of the unit, rejected ones included: the one with the highest ICV. Take its
-   ICV and its hash (the `invoiceHash` that was sent to ZATCA, or the hash your signer returned).
+3. **Find the chain position** the unit continues from. It takes two values, and they follow two different rules:
+
+   - **Last ICV: the highest ICV the unit ever put on a document**, of every type (standard and simplified,
+     invoices and notes) and every status (accepted, rejected, never submitted). A used ICV can never appear on
+     another document (FAQ, page 72), so the next one must be greater than all of them.
+   - **Last hash: the hash of the document the unit generated last in time**, rejected and never submitted ones
+     included, documents that were never signed excluded. The PIH is the hash of the document generated
+     immediately before (FAQ, page 71). Find it by generation order, such as the auto-increment id or the time the
+     document was signed, not by ICV. Take the `invoiceHash` that was sent to ZATCA, or the hash your signer returned.
+
+   If the old code kept one correct chain, both values come from the same document. If it did not, they can come from
+   two documents. Common causes: a counter per document type or per branch, counters taken from approved documents
+   only, a counter reset after re-onboarding, rejected or failed documents deleted. For example, the old code kept
+   one counter for simplified and one for standard invoices: the simplified counter reached 41, while the document
+   generated last was standard invoice 17. The unit continues from ICV 41 and the hash of standard invoice 17. Taking
+   the highest ICV of one type, or of approved documents only, would reuse an ICV that is already on a document.
+
+   The package cannot repair an old broken history. It makes sure that no ICV is reused and that the new chain starts
+   from the true last hash. Keep a record of the two values you used and why.
+
+   A sketch of the two queries; adapt the table and column names to your own schema, and add the unit's condition if
+   the table holds several units:
+
+   ```sql
+   SELECT MAX(icv) FROM invoices;                       -- every type and status
+
+   SELECT hash FROM invoices
+   WHERE hash IS NOT NULL                               -- signed documents only
+   ORDER BY id DESC                                     -- generation order, not ICV
+   LIMIT 1;
+   ```
+
 4. **Import** the private key, the production CSID and that position:
 
    ```bash
@@ -592,12 +636,21 @@ An application that already issues documents, with 1.x or its own code, keeps it
    document. Compare them with your records before going on.
 5. **Switch** your issuing code to `Zatca::unit('bayt')->issue(...)` and resume.
 
-If you have the last document's signed XML rather than its hash, set the position from code. The ICV is read from
-the XML and the hash is recomputed:
+The same position can be set from code. `continueFrom()` takes the two values separately, so it covers a broken
+history too:
+
+```php
+Zatca::unit('bayt')->continueFrom(lastIcv: 1532, lastHash: 'kL0r...Zg==')->save();
+```
+
+If the history was one correct chain and you have the last document's signed XML, `continueAfter()` reads its ICV
+and recomputes its hash. It takes both values from that one document, so do not use it for a broken history:
 
 ```php
 Zatca::unit('bayt')->continueAfter($lastSignedXml)->save();
 ```
+
+Both refuse a unit that has issued documents in this package, and both only fill the attributes: call `save()`.
 
 Your old documents stay in your own tables. Notes that correct them refer to them by number in
 `billingReferences`. Never run the old and the new issuing code at the same time: two processes keeping separate
@@ -725,7 +778,8 @@ class EgsUnit extends \Sevaske\Zatca\Models\EgsUnit
 |---|---|
 | `issue(array\|Invoice $data, ?Model $owner = null): Document` | sign and store the next document of the chain |
 | `documents(): HasMany` | the unit's documents |
-| `continueAfter(string $signedXml): static` | set the chain position after a document issued elsewhere (call `save()`) |
+| `continueFrom(int $lastIcv, ?string $lastHash): static` | set the chain position of an adopted unit: highest ICV used, hash of the last generated document (call `save()`) |
+| `continueAfter(string $signedXml): static` | the same, both values taken from the signed XML of the last document of a correct chain |
 | `previousHash(): string` | the PIH of the next document |
 | `allows(Profile $profile): bool` | whether the unit may issue standard or simplified documents |
 | `isOnboarded(): bool` | has a production CSID and a private key |
@@ -878,7 +932,9 @@ database, in EGS units.
 | `Zatca::api()` | `Zatca::client()` (`Sevaske\ZatcaApi\Client`) |
 | `Http::zatca()` | removed |
 
-The `storage.*` and `invoices_disk` config keys are gone. Rejections and "already reported" answers are now results
+The `storage.*` config keys are gone. A `config/zatca.php` published by 1.x keeps working: the new
+top-level keys come from the package defaults and the old ones are ignored. `env` now also selects which units
+`Zatca::unit()` finds, so a unit imported with `--env=production` is found only when `ZATCA_ENV=production`. Rejections and "already reported" answers are now results
 stored on the document, not exceptions.
 
 ## License

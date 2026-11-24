@@ -4,6 +4,7 @@ namespace Sevaske\Zatca\Commands;
 
 use Illuminate\Support\Facades\Storage;
 use InvalidArgumentException;
+use LogicException;
 use Sevaske\Zatca\Invoice\SigningCredentials;
 use Sevaske\ZatcaApi\Credentials\ProductionCsid;
 
@@ -23,8 +24,8 @@ class ImportCommand extends ZatcaCommand
         {--private-key=zatca/private_key.pem : path of the private key}
         {--credentials=zatca/production_credentials.json : path of the production CSID (JSON)}
         {--csr= : path of the CSR (optional)}
-        {--icv=0 : counter value (ICV) of the last document the unit generated, accepted or rejected}
-        {--hash= : hash of that document (its PIH for the next one)}
+        {--icv=0 : highest counter value (ICV) the unit put on a document, of any type and status}
+        {--hash= : hash of the document the unit generated last in time (the PIH of the next one)}
         {--force : replace the credentials of an existing unit}';
 
     protected $description = 'Import an EGS unit onboarded elsewhere: private key, production CSID and the position of its invoice chain.';
@@ -78,21 +79,19 @@ class ImportCommand extends ZatcaCommand
         $icv = (int) $this->option('icv');
         $hash = $this->option('hash') ?: null;
 
-        if (($icv > 0) !== ($hash !== null) || ($hash !== null && strlen((string) base64_decode($hash, true)) !== 32)) {
-            $this->components->error('Give --icv and --hash of the last generated document together; the hash is a base64 SHA-256 digest.');
+        // an existing unit keeps its position unless a new one is given; continueFrom() refuses a unit with documents
+        if ($icv !== 0 || $hash !== null || ! $unit->exists) {
+            try {
+                $unit->continueFrom($icv, $hash);
+            } catch (InvalidArgumentException) {
+                $this->components->error('Give --icv and --hash of the last generated document together; the hash is a base64 SHA-256 digest.');
 
-            return self::FAILURE;
-        }
-
-        // a unit that issued documents here keeps its chain; an existing one keeps its position unless a new one is given
-        if ($hash !== null || ! $unit->exists) {
-            if ($unit->documents()->exists()) {
-                $this->components->error("EGS unit \"{$unit->key}\" has documents already: its chain position cannot be changed.");
+                return self::FAILURE;
+            } catch (LogicException $e) {
+                $this->components->error($e->getMessage());
 
                 return self::FAILURE;
             }
-
-            $unit->forceFill(['last_icv' => $icv, 'last_hash' => $hash]);
         }
 
         $unit->save();

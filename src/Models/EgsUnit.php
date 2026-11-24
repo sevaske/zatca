@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use LogicException;
 use Saleh7\Zatca\Invoice;
 use Sevaske\Zatca\Enums\DocumentStatus;
 use Sevaske\Zatca\Enums\Profile;
@@ -147,9 +148,14 @@ class EgsUnit extends Model
     }
 
     /**
-     * Continue a chain started elsewhere: the next document follows the given one.
+     * Continue a chain that was one correct chain elsewhere: the next document follows the given one.
      *
-     * Pass the XML of the last document this unit generated (accepted or rejected), exactly as it was signed.
+     * Pass the XML of the last document this unit generated (accepted, rejected or never submitted), exactly as it
+     * was signed. ICV and hash are both taken from it, so use {@see continueFrom()} when the old code kept several
+     * counters, skipped rejected documents or deleted some. Fills the attributes; call save().
+     *
+     * @throws InvalidArgumentException when the XML has no ICV
+     * @throws LogicException when the unit has issued documents in this package
      */
     public function continueAfter(string $signedXml): static
     {
@@ -159,7 +165,46 @@ class EgsUnit extends Model
             throw new InvalidArgumentException('The document has no invoice counter value (ICV).');
         }
 
-        $this->forceFill(['last_icv' => $icv, 'last_hash' => InvoiceXml::hash($signedXml)]);
+        return $this->continueFrom($icv, InvoiceXml::hash($signedXml));
+    }
+
+    /**
+     * Set the chain position of a unit adopted from elsewhere: its next document takes ICV $lastIcv + 1 and PIH
+     * $lastHash.
+     *
+     * - $lastIcv: the highest ICV the unit ever put on a document, of any type and status, so that no ICV is reused.
+     * - $lastHash: the hash of the document the unit generated last in time, rejected and never submitted ones
+     *   included, found by generation order rather than by ICV.
+     *
+     * For one correct chain both come from the same document. After a broken history (separate counters per type,
+     * rejected documents skipped or deleted) they can come from two documents; the old history stays as it is.
+     * 0 and null: the unit has generated nothing yet, its first document takes the initial PIH.
+     *
+     * Fills the attributes; call save().
+     *
+     * @throws InvalidArgumentException when only one of the two is given, the ICV is negative or the hash is not a
+     *                                  base64 SHA-256 digest
+     * @throws LogicException when the unit has issued documents in this package
+     */
+    public function continueFrom(int $lastIcv, ?string $lastHash): static
+    {
+        if ($lastIcv < 0) {
+            throw new InvalidArgumentException('The invoice counter value (ICV) cannot be negative.');
+        }
+
+        if (($lastIcv > 0) !== ($lastHash !== null)) {
+            throw new InvalidArgumentException('Give the last ICV and the last hash together, or neither for a unit that has generated nothing yet.');
+        }
+
+        if ($lastHash !== null && strlen((string) base64_decode($lastHash, true)) !== 32) {
+            throw new InvalidArgumentException('The hash must be a base64 SHA-256 digest (44 characters).');
+        }
+
+        if ($this->exists && $this->documents()->exists()) {
+            throw new LogicException("EGS unit \"{$this->key}\" has documents already: its chain position cannot be changed once it issues documents.");
+        }
+
+        $this->forceFill(['last_icv' => $lastIcv, 'last_hash' => $lastHash]);
 
         return $this;
     }

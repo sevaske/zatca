@@ -19,6 +19,8 @@ A rewrite on top of zatca-api v3 and php-zatca-xml v4, centred on EGS units stor
   `Clearance-Status: 0` when ZATCA answers 303.
 - `zatca:onboard` (key, CSR, compliance CSID, generated compliance samples, production CSID; resumable),
   `zatca:renew`, `zatca:import` (adopt a unit onboarded elsewhere and continue its chain), `zatca:units`.
+- `EgsUnit::continueFrom($lastIcv, $lastHash)` and `continueAfter($signedXml)`: set the chain position of an adopted
+  unit, refused once the unit has documents.
 - `SigningCredentials`: sign with any unit's CSID and private key. `InvoiceChain::INITIAL_HASH`.
 - Events `DocumentIssued` and `DocumentSubmitted` (ZATCA's decision), dispatched after the transaction commits.
 - `HasZatcaDocuments` trait for the application's models. Configurable tables, connection and models.
